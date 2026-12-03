@@ -1,21 +1,14 @@
-# Use a base image
 FROM alpine:latest
 
-# Set environment variables for non-interactive mode
-ENV DEBIAN_FRONTEND=noninteractive
+# git reads/writes its global config here; the folder is mounted from your
+# keystore so identity and signing settings survive container rebuilds.
+ENV GIT_CONFIG_GLOBAL=/root/.config/git/config
 
-# Set the working directory
-WORKDIR /
+RUN apk add --no-cache git openssh-client openssh-keygen
 
-# Copy your scripts into the 'scripts' directory
-COPY ./internal/scripts/setup-git.sh ./scripts/
-COPY ./internal/scripts/command-runner.sh ./scripts/
-RUN chmod +x scripts/setup-git.sh
-RUN chmod +x scripts/command-runner.sh
-RUN mkdir /projects
+COPY ./internal/scripts/setup-git.sh /scripts/setup-git.sh
+RUN chmod +x /scripts/setup-git.sh && mkdir -p /projects
 
-# Install necessary packages
-RUN apk update && apk add --no-cache git gnupg openssh
+WORKDIR /projects
 
-# Default command
 CMD ["/bin/ash"]

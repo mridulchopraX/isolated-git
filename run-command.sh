@@ -1,64 +1,81 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# Runs a git command inside your isolated container.
+#
+#   run-command.sh <username> <git arguments...>
+#   e.g. run-command.sh alice commit -m "First commit"
+#
+# Arguments are passed straight to git, so quotes, spaces, $ and other special
+# characters in them reach git exactly as you typed them.
 
-USERNAME=$1
-COMMAND=$2
+set -euo pipefail
 
-SCRIPT_DIR="$(dirname "$(realpath "$0")")"
-IMAGE_NAME="isolated-git"
-CONTAINER_NAME="$USERNAME-git"
-KEYSTORE="$HOME/my-keystore/$USERNAME"
-SSH_DIR="$KEYSTORE/.ssh"
-GNUPG_DIR="$KEYSTORE/.gnupg"
-PROJECT_HOME="$HOME/Documents/mridulchopraX"
-
-shift 2;
-
-ARGS=("$@") # This captures all arguments correctly
-# Convert the array back to a single string with quotes
-ARGS_STR=""
-for arg in "${ARGS[@]}"; do
-    ARGS_STR+=$arg
-done
-ARGS_STR=${ARGS_STR% } # Remove the trailing space
-
-echo $USERNAME
-
-if [ ! "$(docker ps -a -q -f name=^${CONTAINER_NAME}$)" ]; then
-    echo "📦 Creating and starting container '$CONTAINER_NAME'..."
-    docker run -dti \
-    -v $SSH_DIR:"/root/.ssh" \
-    -v $GNUPG_DIR:"/root/.gnupg" \
-    -v "$PROJECT_HOME":"/projects" \
-    --name "$CONTAINER_NAME" \
-    "$IMAGE_NAME" \
-    /bin/ash
-elif [ ! "$(docker ps -q -f name=^${CONTAINER_NAME}$)" ]; then
-    # Container exists but is not running
-    echo "⚙️ Starting the existing container '$CONTAINER_NAME'."
-    docker start "$CONTAINER_NAME"
+if [ "$#" -lt 1 ]; then
+    echo "Usage: $(basename "$0") <username> <git arguments...>" >&2
+    exit 2
 fi
 
-COMMAND_STR+="\"$COMMAND\" "
+USERNAME="$1"
+shift
+CONTAINER_NAME="$USERNAME-git"
 
-    # Call the script with the correct parameters
-    # echo "<run-command> Command : $COMMAND_STR, ARGS : $ARGS_STR"
+# realpath is missing on older macOS (before 13), so fall back to cd + pwd -P.
+resolve_dir() {
+    if command -v realpath >/dev/null 2>&1; then
+        realpath "$1" 2>/dev/null && return 0
+    fi
+    (cd "$1" 2>/dev/null && pwd -P)
+}
 
-# Map the host CWD onto the container's /projects mount, so my-git works from
-# the projects root and from nested sub-directories, not just direct children.
-HOST_PWD="$(realpath "$PWD")"
-PROJECT_HOME_REAL="$(realpath "$PROJECT_HOME")"
+if ! docker info >/dev/null 2>&1; then
+    echo "❌ Docker is not running. Start Docker and try again." >&2
+    exit 1
+fi
+
+if ! docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    echo "❌ Container '$CONTAINER_NAME' does not exist. Run get-started.sh again (your keys are kept)." >&2
+    exit 1
+fi
+
+if [ "$(docker container inspect -f '{{.State.Running}}' "$CONTAINER_NAME")" != "true" ]; then
+    echo "⚙️ Starting the existing container '$CONTAINER_NAME'." >&2
+    docker start "$CONTAINER_NAME" >/dev/null
+fi
+
+# The projects folder is whatever the container actually mounts at /projects,
+# so it always matches the folder you gave get-started.sh on this computer.
+PROJECT_HOME="$(docker container inspect \
+    -f '{{range .Mounts}}{{if eq .Destination "/projects"}}{{.Source}}{{end}}{{end}}' \
+    "$CONTAINER_NAME")"
+if [ -z "$PROJECT_HOME" ]; then
+    echo "❌ Container '$CONTAINER_NAME' has no /projects mount. Run get-started.sh again." >&2
+    exit 1
+fi
+
+PROJECT_HOME_REAL="$(resolve_dir "$PROJECT_HOME")" || {
+    echo "❌ Projects folder '$PROJECT_HOME' no longer exists. Run get-started.sh again with the right folder." >&2
+    exit 1
+}
+HOST_PWD="$(resolve_dir "$PWD")"
+
+# Map the host working directory onto the container's /projects mount, so
+# my-git works from the projects root and from any nested sub-directory.
 case "$HOST_PWD" in
     "$PROJECT_HOME_REAL")
-        PROJECT="." ;;
+        WORKDIR="/projects" ;;
     "$PROJECT_HOME_REAL"/*)
-        PROJECT="${HOST_PWD#$PROJECT_HOME_REAL/}" ;;
+        WORKDIR="/projects/${HOST_PWD#"$PROJECT_HOME_REAL"/}" ;;
     *)
         echo "❌ my-git must be run inside $PROJECT_HOME_REAL (currently in $HOST_PWD)" >&2
         exit 1 ;;
 esac
-COMMAND_RUNNER="scripts/command-runner.sh"
+
+# Only ask Docker for a TTY when we have one, so my-git also works in scripts,
+# pipes and IDE terminals.
+TTY_FLAGS=(-i)
+if [ -t 0 ] && [ -t 1 ]; then
+    TTY_FLAGS+=(-t)
+fi
 
 export DOCKER_CLI_HINTS=false
-
-docker exec -ti "$CONTAINER_NAME" \
-/bin/ash -c "$COMMAND_RUNNER \"$PROJECT\" $COMMAND_STR $ARGS_STR"
+exec docker exec "${TTY_FLAGS[@]}" -w "$WORKDIR" "$CONTAINER_NAME" git "$@"

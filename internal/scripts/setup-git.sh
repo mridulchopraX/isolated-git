@@ -1,52 +1,128 @@
 #!/bin/ash
+#
+# Runs inside the container. Sets up:
+#   - an SSH key to authenticate with GitHub   (~/.ssh/id_ed25519.GitHub)
+#   - a separate SSH key to sign commits/tags  (~/.ssh/id_ed25519.GitHub-signing)
+#   - your git identity and SSH commit signing
+#
+# Safe to run again: existing keys are reused, config is rewritten in place.
 
-set -e  # Exit immediately if a command exits with a non-zero status
+set -e
 
-# Prompt for username and email
-echo -e "\033[34m"
-echo "Enter your username : "
-echo -e "\033[0m"
-read username
+SSH_DIR=/root/.ssh
+AUTH_KEY="$SSH_DIR/id_ed25519.GitHub"
+SIGN_KEY="$SSH_DIR/id_ed25519.GitHub-signing"
+ALLOWED_SIGNERS="$SSH_DIR/allowed_signers"
+SSH_CONFIG="$SSH_DIR/config"
 
+blue()  { printf '\033[34m%s\033[0m\n' "$*"; }
+green() { printf '\033[0;32m%s\033[0m\n' "$*"; }
 
-echo -e "\033[34m"
-echo "Enter your email : "
-echo -e "\033[0m"
-read email
+mkdir -p "$SSH_DIR" "$(dirname "$GIT_CONFIG_GLOBAL")"
+chmod 700 "$SSH_DIR"
+touch "$GIT_CONFIG_GLOBAL"
 
-# Generate SSH key
-ssh-keygen -o -a 256 -t ed25519 -C "$email - $(date +'%m/%d/%Y')" -f /root/.ssh/id_ed25519.GitHub || { echo "SSH key generation failed"; exit 1; }
+# --- Identity -----------------------------------------------------------------
+default_name="$(git config --global user.name || echo "${GIT_SETUP_USERNAME:-}")"
+default_email="$(git config --global user.email || true)"
 
-# Start SSH agent
-echo 'eval "$(ssh-agent -s)"' >>~/.profile
-eval "$(ssh-agent -s)"
-ssh-add -k /root/.ssh/id_ed25519.GitHub
+blue "Enter your name for commits [${default_name}]: "
+read -r name
+name="${name:-$default_name}"
 
-# Print SSH key with green color
-echo -e "<<< PRINTING SSH KEY CONTENTS. PLEASE ADD TO YOUR GITHUB ACCOUNT >>>"
-echo -e "\033[0;32m"  # Set text color to green
-cat /root/.ssh/id_ed25519.GitHub.pub
-echo -e "\033[0m"  # Reset text color to default
+blue "Enter your GitHub email [${default_email}]: "
+read -r email
+email="${email:-$default_email}"
 
-# Generate GPG key
-gpg --quick-generate-key "$username (GitHub Signing Key) <$email>" future-default default 5y || { echo "GPG key generation failed"; exit 1; }
+if [ -z "$name" ] || [ -z "$email" ]; then
+    echo "❌ Name and email are required." >&2
+    exit 1
+fi
 
-# Extract GPG key ID
-key=$(gpg --list-secret-keys --keyid-format LONG | grep 'sec' | awk '{print $2}' | cut -d'/' -f2)
-echo -e "\033[0;32m"
-gpg --armor --export $key
-echo -e "\033[0m"
+# --- Authentication key -------------------------------------------------------
+if [ -f "$AUTH_KEY" ]; then
+    echo "🔑 Reusing existing authentication key $AUTH_KEY"
+else
+    echo "🔑 Generating authentication key (you can set a passphrase)..."
+    ssh-keygen -a 256 -t ed25519 -C "$email - $(date +'%m/%d/%Y')" -f "$AUTH_KEY"
+fi
 
-# Configure SSH for GitHub
-echo -e "Host GitHub\n    User git\n    Hostname github.com\n    IdentityFile ~/.ssh/id_ed25519.GitHub" >> ~/.ssh/config
+# --- Signing key (separate key, no passphrase) --------------------------------
+if [ -f "$SIGN_KEY" ]; then
+    echo "✍️ Reusing existing signing key $SIGN_KEY"
+else
+    echo "✍️ Generating commit signing key..."
+    ssh-keygen -q -t ed25519 -C "$email" -f "$SIGN_KEY" -N ""
+fi
+chmod 600 "$AUTH_KEY" "$SIGN_KEY"
 
-# Set global Git configuration
-git config --global user.signingkey $key
+# --- SSH config: use the auth key for github.com and the GitHub alias ----------
+# Written as a managed block so re-running setup does not add duplicates.
+BEGIN_MARK="# >>> isolated-git >>>"
+END_MARK="# <<< isolated-git <<<"
+if [ -f "$SSH_CONFIG" ]; then
+    # Drop the managed block and the old unmanaged "Host GitHub" block.
+    awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+        $0 == b { skip = 1; next }
+        $0 == e { skip = 0; next }
+        skip { next }
+        /^Host GitHub$/ { legacy = 1; next }
+        legacy && /^[ \t]/ { next }
+        { legacy = 0; print }
+    ' "$SSH_CONFIG" > "$SSH_CONFIG.tmp"
+    mv "$SSH_CONFIG.tmp" "$SSH_CONFIG"
+fi
+cat >> "$SSH_CONFIG" <<EOF
+$BEGIN_MARK
+Host github.com GitHub
+    HostName github.com
+    User git
+    IdentityFile $AUTH_KEY
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new
+$END_MARK
+EOF
+chmod 600 "$SSH_CONFIG"
+
+# --- Git config ---------------------------------------------------------------
+# Remove leftovers from the old GPG-based setup.
+git config --global --unset-all gpg.program 2>/dev/null || true
+git config --global --unset-all user.signingkey 2>/dev/null || true
+
+git config --global user.name "$name"
+git config --global user.email "$email"
+git config --global gpg.format ssh
+git config --global user.signingkey "$SIGN_KEY.pub"
 git config --global commit.gpgsign true
-git config --global user.email $email
+git config --global tag.gpgsign true
+echo "$email namespaces=\"git\" $(cat "$SIGN_KEY.pub")" > "$ALLOWED_SIGNERS"
+git config --global gpg.ssh.allowedSignersFile "$ALLOWED_SIGNERS"
+# Mounted folders can be owned by another user (e.g. on Linux hosts); this
+# container only ever works on your projects, so trust them.
+git config --global --replace-all safe.directory '*'
 
-# Set up GPG TTY
-export GPG_TTY=$(tty)
+# --- Check signing works ------------------------------------------------------
+tmp_repo="$(mktemp -d)"
+git -C "$tmp_repo" init -q
+git -C "$tmp_repo" commit -q --allow-empty -m "signing test"
+if git -C "$tmp_repo" verify-commit HEAD >/dev/null 2>&1; then
+    green "✅ Commit signing works."
+else
+    echo "❌ Commit signing test failed:" >&2
+    git -C "$tmp_repo" verify-commit HEAD >&2 || true
+    rm -rf "$tmp_repo"
+    exit 1
+fi
+rm -rf "$tmp_repo"
 
-# Test GPG signing
-echo "test" | gpg --clearsign
+# --- Show keys to add to GitHub -----------------------------------------------
+echo
+echo "<<< ADD BOTH KEYS AT https://github.com/settings/keys -> New SSH key >>>"
+echo
+echo "1) Key type: Authentication Key"
+green "$(cat "$AUTH_KEY.pub")"
+echo
+echo "2) Key type: Signing Key"
+green "$(cat "$SIGN_KEY.pub")"
+echo
+echo "After adding them, test with: my-git ls-remote git@github.com:<you>/<repo>.git"
