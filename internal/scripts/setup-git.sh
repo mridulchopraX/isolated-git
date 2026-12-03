@@ -26,18 +26,39 @@ touch "$GIT_CONFIG_GLOBAL"
 default_name="$(git config --global user.name || echo "${GIT_SETUP_USERNAME:-}")"
 default_email="$(git config --global user.email || true)"
 
-blue "Enter your name for commits [${default_name}]: "
-read -r name
-name="${name:-$default_name}"
+valid_name()  { [ -n "$1" ] && ! printf '%s' "$1" | grep -q '[[:cntrl:]]'; }
+valid_email() { printf '%s' "$1" | grep -Eq '^[^[:space:][:cntrl:]@]+@[^[:space:][:cntrl:]@]+\.[^[:space:][:cntrl:]@]+$'; }
 
-blue "Enter your GitHub email [${default_email}]: "
-read -r email
-email="${email:-$default_email}"
-
-if [ -z "$name" ] || [ -z "$email" ]; then
-    echo "❌ Name and email are required." >&2
+# ask <prompt> <default> <validator> <error>: re-prompts until the answer is
+# valid; gives up after 3 tries, or at once if input ends (e.g. the terminal
+# closed), so junk is never written to your git config.
+ask() {
+    tries=0
+    while [ "$tries" -lt 3 ]; do
+        blue "$1 [$2]: "
+        if ! read -r answer; then
+            echo "❌ No input received. Nothing was changed." >&2
+            exit 1
+        fi
+        answer="${answer:-$2}"
+        if "$3" "$answer"; then
+            REPLY="$answer"
+            return 0
+        fi
+        echo "⚠️ $4" >&2
+        tries=$((tries + 1))
+    done
+    echo "❌ Too many invalid answers. Nothing was changed." >&2
     exit 1
-fi
+}
+
+ask "Enter your name for commits" "$default_name" valid_name \
+    "Name must not be empty or contain control characters."
+name="$REPLY"
+
+ask "Enter your GitHub email" "$default_email" valid_email \
+    "That is not a valid email address (expected something like you@example.com)."
+email="$REPLY"
 
 # --- Authentication key -------------------------------------------------------
 if [ -f "$AUTH_KEY" ]; then
